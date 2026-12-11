@@ -76,6 +76,7 @@ class GridWorldApp:
         self._message_is_error = False
         self._message_time = 0.0
         self._running = True
+        self.next_mode: str | None = None  # set to "multi" to switch modes (V3)
         # --- V2 navigation state
         self.algorithm = "A*"
         self.agent: Agent | None = None
@@ -95,25 +96,33 @@ class GridWorldApp:
     # ------------------------------------------------------------------ #
     # Main loop
     # ------------------------------------------------------------------ #
+    CAPTION = "Grid World — V2 Single Autonomous Agent"
+
     def run(self) -> None:
+        """Standalone entry point (V2 behaviour): open a window and run this mode."""
         pygame.init()
-        pygame.display.set_caption("Grid World — V2 Single Autonomous Agent")
         screen = pygame.display.set_mode(WINDOW_SIZE)
-        clock = pygame.time.Clock()
-        self.init_fonts()
         try:
-            while self._running:
-                dt = clock.tick(FPS) / 1000
-                for event in pygame.event.get():
-                    self.handle_event(event)
-                self.sync_agent()  # after edits, before any movement
-                self.update(dt)
-                t0 = time.perf_counter()
-                self.draw(screen)
-                self.draw_ms = 0.9 * self.draw_ms + 0.1 * (time.perf_counter() - t0) * 1000
-                pygame.display.flip()
+            self.run_loop(screen)
         finally:
             pygame.quit()
+
+    def run_loop(self, screen: pygame.Surface) -> str | None:
+        """Run until quit or mode switch. Returns the next mode name or None."""
+        pygame.display.set_caption(self.CAPTION)
+        clock = pygame.time.Clock()
+        self.init_fonts()
+        while self._running:
+            dt = clock.tick(FPS) / 1000
+            for event in pygame.event.get():
+                self.handle_event(event)
+            self.sync_agent()  # after edits, before any movement
+            self.update(dt)
+            t0 = time.perf_counter()
+            self.draw(screen)
+            self.draw_ms = 0.9 * self.draw_ms + 0.1 * (time.perf_counter() - t0) * 1000
+            pygame.display.flip()
+        return self.next_mode
 
     def init_fonts(self) -> None:
         self.font = pygame.font.Font(None, 24)
@@ -356,6 +365,9 @@ class GridWorldApp:
         # ---- V1 editing keys
         if key in (pygame.K_ESCAPE, pygame.K_q):
             self._running = False
+        elif key == pygame.K_m:
+            self.next_mode = "multi"
+            self._running = False
         elif key == pygame.K_1:
             self._set_mode(EditMode.OBSTACLE)
         elif key == pygame.K_2:
@@ -558,6 +570,7 @@ class GridWorldApp:
                 ("X", "reset agent"),
                 ("- / =", "speed - / +"),
                 ("E", "toggle explored cells"),
+                ("M", "multi-agent mode"),
             )),
         ):
             text(title, right, ry, MUTED)

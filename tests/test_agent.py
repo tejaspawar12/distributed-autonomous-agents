@@ -214,5 +214,76 @@ class TestPathInvalidation(unittest.TestCase):
         self.assertEqual(self.agent.state, AgentState.ARRIVED)
 
 
+class TestV3Extensions(unittest.TestCase):
+    """next_move, waiting statistics, per-agent algorithm and adopt_plan (V3)."""
+
+    def test_next_move_is_read_only(self) -> None:
+        env = GridEnvironment(4, 4)
+        agent = Agent("a", env, (0, 0), (0, 3))
+        self.assertIsNone(agent.next_move())  # no plan yet
+        agent.plan()
+        before = (agent.position, agent.state, agent.path, agent.steps_taken)
+        self.assertEqual(agent.next_move(), (0, 1))
+        self.assertEqual(agent.next_move(), (0, 1))
+        self.assertEqual(before, (agent.position, agent.state, agent.path, agent.steps_taken))
+        agent.step()
+        self.assertEqual(agent.next_move(), (0, 2))
+
+    def test_next_move_none_when_plan_stale_or_finished(self) -> None:
+        env = GridEnvironment(4, 4)
+        agent = Agent("a", env, (0, 0), (0, 1))
+        agent.plan()
+        env.add_obstacle((3, 3))
+        self.assertIsNone(agent.next_move())
+        self.assertEqual(agent.state, AgentState.READY)  # next_move does not invalidate
+        agent.plan()
+        agent.step()
+        self.assertIsNone(agent.next_move())  # arrived
+
+    def test_waiting_statistics(self) -> None:
+        agent = Agent("a", GridEnvironment(3, 3), (0, 0), (0, 2))
+        agent.plan()
+        agent.record_wait("blocked by b")
+        agent.record_wait("blocked by b")
+        self.assertEqual((agent.waiting_ticks, agent.consecutive_waits), (2, 2))
+        self.assertTrue(agent.is_waiting)
+        self.assertEqual(agent.last_blocked_reason, "blocked by b")
+        agent.step()
+        self.assertEqual((agent.waiting_ticks, agent.consecutive_waits), (2, 0))
+        self.assertFalse(agent.is_waiting)
+        agent.reset()
+        self.assertEqual((agent.waiting_ticks, agent.consecutive_waits), (0, 0))
+        self.assertIsNone(agent.last_blocked_reason)
+
+    def test_per_agent_algorithm(self) -> None:
+        env = GridEnvironment(4, 4)
+        self.assertEqual(Agent("a", env, (0, 0), (3, 3)).plan().algorithm, "A*")  # V2 default
+        agent = Agent("b", env, (0, 0), (3, 3), algorithm="BFS")
+        self.assertEqual(agent.plan().algorithm, "BFS")
+        self.assertEqual(agent.plan("Dijkstra").algorithm, "Dijkstra")  # explicit wins
+        with self.assertRaises(AgentError):
+            Agent("c", env, (0, 0), algorithm="DFS")
+
+    def test_adopt_plan_accepts_fresh_rejects_stale(self) -> None:
+        from gridworld.pathfinding import bfs
+        env = GridEnvironment(4, 4)
+        agent = Agent("a", env, (0, 0), (3, 3))
+        fresh = bfs(env, (0, 0), (3, 3))
+        self.assertTrue(agent.adopt_plan(fresh, env.version))
+        self.assertEqual(agent.state, AgentState.READY)
+        self.assertEqual(agent.path, fresh.path)
+
+        version = env.version
+        env.add_obstacle((2, 2))
+        agent.invalidate_plan()
+        self.assertFalse(agent.adopt_plan(fresh, version))  # computed for old environment
+        self.assertEqual(agent.state, AgentState.IDLE)
+        other_start = bfs(env, (0, 1), (3, 3))
+        self.assertFalse(agent.adopt_plan(other_start, env.version))  # wrong start
+        other_goal = bfs(env, (0, 0), (3, 2))
+        self.assertFalse(agent.adopt_plan(other_goal, env.version))  # wrong goal
+        self.assertEqual(agent.path, ())
+
+
 if __name__ == "__main__":
     unittest.main()

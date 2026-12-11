@@ -18,6 +18,14 @@ State machine
 
 PLANNING is transient while planning is synchronous; it exists so the state
 machine stays the same if planning later becomes asynchronous.
+
+Multi-agent support (V3)
+------------------------
+``next_move()`` reports the cell the agent *would* enter without moving it, so a
+simulation can collect every agent's proposal before committing any of them.
+Waiting is not a separate state: an agent that has a plan but was not allowed
+to move keeps its plan (READY/MOVING) and its wait counters go up
+(``record_wait``). ``is_waiting`` exposes that condition.
 """
 
 from __future__ import annotations
@@ -50,10 +58,13 @@ class Agent:
         env: GridEnvironment,
         start: Position,
         goal: Position | None = None,
+        algorithm: str = "A*",
     ) -> None:
         self._env = env
         self._require_free(start, "start")
+        self._require_algorithm(algorithm)
         self.agent_id = agent_id
+        self.algorithm = algorithm  # used by plan() when no algorithm is given
         self._start = start
         self._position = start
         self._goal: Position | None = None
@@ -63,6 +74,10 @@ class Agent:
         self._planned_version: int | None = None
         self.last_result: SearchResult | None = None
         self.steps_taken = 0
+        # Waiting statistics, updated by whoever schedules the agent (V3 simulation).
+        self.waiting_ticks = 0  # total ticks spent unable to move while having a plan
+        self.consecutive_waits = 0  # current run of waits; reset by a successful move
+        self.last_blocked_reason: str | None = None
         if goal is not None:
             self.set_goal(goal)
 
@@ -102,6 +117,27 @@ class Agent:
         """True if a plan exists and the environment has not changed since it was made."""
         return self.has_plan and self._planned_version == self._env.version
 
+    @property
+    def is_waiting(self) -> bool:
+        """Has a plan but was blocked on its most recent scheduling attempt."""
+        return self.has_plan and self.consecutive_waits > 0
+
+    def next_move(self) -> Position | None:
+        """The cell ``step()`` would enter, or None if there is no valid plan.
+
+        Read-only: never moves the agent or changes its state, so it is safe to
+        call for every agent before any of them moves.
+        """
+        if not self.is_plan_valid():
+            return None
+        return self._path[self._path_index + 1]
+
+    def record_wait(self, reason: str) -> None:
+        """Note that the agent was scheduled but not allowed to move this tick."""
+        self.waiting_ticks += 1
+        self.consecutive_waits += 1
+        self.last_blocked_reason = reason
+
     # ------------------------------------------------------------------ #
     # Goal and planning
     # ------------------------------------------------------------------ #
@@ -110,19 +146,43 @@ class Agent:
         self._goal = goal
         self._clear_plan(AgentState.IDLE)
 
-    def plan(self, algorithm: str = "A*", costs: CostMap = UNIFORM_COST) -> SearchResult:
+    def plan(
+        self, algorithm: str | None = None, costs: CostMap = UNIFORM_COST
+    ) -> SearchResult:
         """Plan a route from the current position to the goal.
 
+        Uses ``algorithm`` if given, otherwise ``self.algorithm`` (default "A*").
         Ends in READY (path found), ARRIVED (already at the goal) or
         UNREACHABLE (no path). The environment is not modified.
         """
         if self._goal is None:
             raise AgentError("Agent has no destination.")
-        if algorithm not in ALGORITHMS:
-            raise AgentError(f"Unknown algorithm {algorithm!r}; choose from {list(ALGORITHMS)}.")
+        algorithm = self.algorithm if algorithm is None else algorithm
+        self._require_algorithm(algorithm)
 
         self._clear_plan(AgentState.PLANNING)
         result = ALGORITHMS[algorithm](self._env, self._position, self._goal, costs)
+        self._apply_result(result)
+        return result
+
+    def adopt_plan(self, result: SearchResult, env_version: int) -> bool:
+        """Accept a plan computed elsewhere (e.g. by a worker thread or process).
+
+        Rejected (returns False, agent unchanged) if it is stale: computed for
+        another environment version, start position or goal. This is how
+        results from parallel planners are validated before use.
+        """
+        if (
+            env_version != self._env.version
+            or result.start != self._position
+            or result.goal != self._goal
+        ):
+            return False
+        self._clear_plan(AgentState.PLANNING)
+        self._apply_result(result)
+        return True
+
+    def _apply_result(self, result: SearchResult) -> None:
         self.last_result = result
         if not result.found:
             self._state = AgentState.UNREACHABLE
@@ -133,7 +193,6 @@ class Agent:
             self._path_index = 0
             self._planned_version = self._env.version
             self._state = AgentState.READY
-        return result
 
     def invalidate_plan(self) -> None:
         """Drop the current plan (the agent stays where it is)."""
@@ -157,6 +216,7 @@ class Agent:
 
         nxt = self._path[self._path_index + 1]
         self._move_to(nxt)
+        self.consecutive_waits = 0
         self._path_index += 1
         self._state = AgentState.MOVING
         if self._position == self._goal:
@@ -178,6 +238,9 @@ class Agent:
         """Return to the start position and forget the plan."""
         self._position = self._start
         self.steps_taken = 0
+        self.waiting_ticks = 0
+        self.consecutive_waits = 0
+        self.last_blocked_reason = None
         self.last_result = None
         self._clear_plan(AgentState.IDLE)
 
@@ -201,6 +264,11 @@ class Agent:
         self._path_index = 0
         self._planned_version = None
         self._state = new_state
+
+    @staticmethod
+    def _require_algorithm(algorithm: str) -> None:
+        if algorithm not in ALGORITHMS:
+            raise AgentError(f"Unknown algorithm {algorithm!r}; choose from {list(ALGORITHMS)}.")
 
     def _require_free(self, pos: Position, name: str) -> None:
         if not self._env.in_bounds(pos):

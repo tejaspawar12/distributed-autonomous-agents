@@ -11,6 +11,7 @@ top-left corner.
 from __future__ import annotations
 
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 
@@ -205,18 +206,20 @@ class GridEnvironment:
         self._version += 1
 
     def generate_random_obstacles(
-        self, density: float = 0.25, seed: int | None = None
+        self, density: float = 0.25, seed: int | None = None,
+        reserved: Iterable[Position] = (),
     ) -> int:
         """Replace all obstacles with a random layout.
 
         ``density`` is the fraction of *eligible* cells (cells that are not the
-        start or goal) that become obstacles. Pass ``seed`` for reproducible
-        layouts. Returns the number of obstacles placed.
+        start, goal or in ``reserved``) that become obstacles. ``reserved`` lets
+        callers protect extra cells, e.g. agent positions. Pass ``seed`` for
+        reproducible layouts. Returns the number of obstacles placed.
         """
         if not 0.0 <= density <= 1.0:
             raise InvalidOperationError(f"Density must be in [0, 1], got {density}.")
         rng = random.Random(seed)
-        reserved = {p for p in (self._start, self._goal) if p is not None}
+        reserved = set(reserved) | {p for p in (self._start, self._goal) if p is not None}
         eligible = [
             (r, c)
             for r in range(self._rows)

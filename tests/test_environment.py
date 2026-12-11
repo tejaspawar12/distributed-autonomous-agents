@@ -254,5 +254,20 @@ class TestV2Additions(unittest.TestCase):
         self.assertEqual(Direction.UP.apply((1, 1)), (0, 1))
 
 
+    def test_random_obstacles_respect_reserved_cells(self) -> None:
+        env = GridEnvironment(6, 6)
+        reserved = {(0, 0), (2, 3), (5, 5)}
+        placed = env.generate_random_obstacles(1.0, seed=4, reserved=reserved)
+        self.assertEqual(placed, 36 - 3)
+        self.assertFalse(reserved & env.obstacles())
+
+    def test_random_obstacles_unchanged_without_reserved(self) -> None:
+        # The V3 parameter must not change V1/V2 seeded layouts.
+        a, b = GridEnvironment(10, 10), GridEnvironment(10, 10)
+        a.generate_random_obstacles(0.3, seed=9)
+        b.generate_random_obstacles(0.3, seed=9, reserved=())
+        self.assertEqual(a.obstacles(), b.obstacles())
+
+
 if __name__ == "__main__":
     unittest.main()
