@@ -4,6 +4,7 @@ import unittest
 
 from gridworld.environment import (
     Cell,
+    Direction,
     GridEnvironment,
     InvalidOperationError,
     InvalidPositionError,
@@ -210,6 +211,47 @@ class TestStats(unittest.TestCase):
         self.assertAlmostEqual(s.obstacle_density, 0.1)
         self.assertEqual(s.start, (3, 4))
         self.assertIsNone(s.goal)
+
+
+class TestV2Additions(unittest.TestCase):
+    """version counter and neighbors() added in V2 for agents and pathfinding."""
+
+    def test_version_changes_on_every_mutation(self) -> None:
+        env = GridEnvironment(5, 5)
+        mutations = [
+            lambda: env.add_obstacle((1, 1)),
+            lambda: env.remove_obstacle((1, 1)),
+            lambda: env.set_start((0, 0)),
+            lambda: env.set_goal((4, 4)),
+            lambda: env.clear_start(),
+            lambda: env.clear_goal(),
+            lambda: env.generate_random_obstacles(0.2, seed=1),
+            lambda: env.clear_obstacles(),
+            lambda: env.resize(6, 6),
+            lambda: env.reset(),
+        ]
+        for i, mutate in enumerate(mutations):
+            before = env.version
+            mutate()
+            self.assertGreater(env.version, before, f"mutation {i} did not bump version")
+
+    def test_version_unchanged_by_noops_and_reads(self) -> None:
+        env = GridEnvironment(5, 5)
+        env.add_obstacle((2, 2))
+        before = env.version
+        env.add_obstacle((2, 2))  # already an obstacle
+        env.remove_obstacle((3, 3))  # already free
+        env.stats()
+        env.neighbors((0, 0))
+        env.to_matrix()
+        self.assertEqual(env.version, before)
+
+    def test_neighbors(self) -> None:
+        env = GridEnvironment(3, 3)
+        env.add_obstacle((0, 1))
+        self.assertEqual(env.neighbors((0, 0)), [(1, 0)])  # up/left out of bounds, right blocked
+        self.assertEqual(env.neighbors((1, 1)), [(2, 1), (1, 0), (1, 2)])  # Direction order
+        self.assertEqual(Direction.UP.apply((1, 1)), (0, 1))
 
 
 if __name__ == "__main__":
