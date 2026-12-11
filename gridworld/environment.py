@@ -12,9 +12,21 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import Enum, IntEnum
 
 Position = tuple[int, int]
+
+
+class Direction(Enum):
+    """The four grid moves, as (d_row, d_col). Order is fixed so searches are deterministic."""
+
+    UP = (-1, 0)
+    DOWN = (1, 0)
+    LEFT = (0, -1)
+    RIGHT = (0, 1)
+
+    def apply(self, pos: Position) -> Position:
+        return (pos[0] + self.value[0], pos[1] + self.value[1])
 
 
 class Cell(IntEnum):
@@ -69,10 +81,18 @@ class GridEnvironment:
         self._grid: list[list[Cell]] = self._empty_grid(rows, cols)
         self._start: Position | None = None
         self._goal: Position | None = None
+        # Incremented on every state change. Consumers (e.g. an agent holding a
+        # planned path) compare versions to detect that their view is stale.
+        self._version = 0
 
     # ------------------------------------------------------------------ #
     # Read-only properties
     # ------------------------------------------------------------------ #
+    @property
+    def version(self) -> int:
+        """Monotonic change counter; differs whenever cells, start, goal or size change."""
+        return self._version
+
     @property
     def rows(self) -> int:
         return self._rows
@@ -119,6 +139,20 @@ class GridEnvironment:
             if self._grid[r][c] is Cell.OBSTACLE
         }
 
+    def neighbors(self, pos: Position) -> list[Position]:
+        """Free, in-bounds 4-connected neighbours of ``pos``, in ``Direction`` order.
+
+        This is the adjacency function of the implicit graph that the grid
+        represents: nodes are free cells, edges join orthogonal neighbours.
+        """
+        result = []
+        for direction in Direction:
+            row, col = direction.apply(pos)
+            if 0 <= row < self._rows and 0 <= col < self._cols:
+                if self._grid[row][col] is Cell.FREE:
+                    result.append((row, col))
+        return result
+
     def to_matrix(self) -> list[list[int]]:
         """Copy of the grid as a list of int rows (0 = free, 1 = obstacle)."""
         return [[int(cell) for cell in row] for row in self._grid]
@@ -147,12 +181,16 @@ class GridEnvironment:
         if pos == self._goal:
             raise InvalidOperationError(f"Cannot place obstacle on goal {pos}.")
         row, col = pos
-        self._grid[row][col] = Cell.OBSTACLE
+        if self._grid[row][col] is not Cell.OBSTACLE:
+            self._grid[row][col] = Cell.OBSTACLE
+            self._version += 1
 
     def remove_obstacle(self, pos: Position) -> None:
         self._require_in_bounds(pos)
         row, col = pos
-        self._grid[row][col] = Cell.FREE
+        if self._grid[row][col] is not Cell.FREE:
+            self._grid[row][col] = Cell.FREE
+            self._version += 1
 
     def toggle_obstacle(self, pos: Position) -> bool:
         """Flip a cell between free and obstacle. Returns True if it is now an obstacle."""
@@ -164,6 +202,7 @@ class GridEnvironment:
 
     def clear_obstacles(self) -> None:
         self._grid = self._empty_grid(self._rows, self._cols)
+        self._version += 1
 
     def generate_random_obstacles(
         self, density: float = 0.25, seed: int | None = None
@@ -196,16 +235,20 @@ class GridEnvironment:
     def set_start(self, pos: Position) -> None:
         self._validate_endpoint(pos, other=self._goal, name="start", other_name="goal")
         self._start = pos
+        self._version += 1
 
     def set_goal(self, pos: Position) -> None:
         self._validate_endpoint(pos, other=self._start, name="goal", other_name="start")
         self._goal = pos
+        self._version += 1
 
     def clear_start(self) -> None:
         self._start = None
+        self._version += 1
 
     def clear_goal(self) -> None:
         self._goal = None
+        self._version += 1
 
     # ------------------------------------------------------------------ #
     # Whole-environment operations
@@ -231,6 +274,7 @@ class GridEnvironment:
             self._start = None
         if self._goal is not None and not self.in_bounds(self._goal):
             self._goal = None
+        self._version += 1
 
     # ------------------------------------------------------------------ #
     # Internal helpers
