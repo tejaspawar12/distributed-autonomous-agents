@@ -26,7 +26,7 @@ from gridworld.communication.worker import WorkerConfig
 from gridworld.environment import Cell, GridError, Position
 from gridworld.multi_agent_evaluation import MultiScenario, scenario_independent
 from gridworld.multi_app import MultiAgentApp, agent_color
-from gridworld.simulation import SimulationStatus
+from gridworld.simulation import SimulationStatus, TaskOutcome
 
 DISCONNECTED_COLOR = (150, 150, 150)
 UNRESPONSIVE_RING = (170, 60, 220)
@@ -132,8 +132,7 @@ class NetworkedApp(MultiAgentApp):
                          "Agents have the new snapshot; press P to replan.", error=True)
         elif result.status is SimulationStatus.COMPLETED:
             self.running = False
-            c = self.sim.counts()
-            self._notify(f"Completed at tick {self.sim.tick_count}: {c['arrived']}/{c['total']} arrived.")
+            self._notify_outcome()
         elif result.status is SimulationStatus.STUCK:
             self.running = False
             cycles = ", ".join(" -> ".join(c + (c[0],)) for c in result.circular_waits)
@@ -142,6 +141,12 @@ class NetworkedApp(MultiAgentApp):
         elif result.silent:
             self._notify(f"Tick {result.tick}: no reply from {', '.join(result.silent)} before the "
                          "deadline (they stay put).", error=True)
+
+    def unavailable_agents(self) -> tuple[str, ...]:
+        """Agents whose process is disconnected: they keep their cell but cannot act."""
+        if self.server is None:
+            return ()
+        return tuple(a for a, link in self.server.links.items() if link.status == "disconnected")
 
     # ------------------------------------------------------------------ #
     # Actions (override the in-process versions)
@@ -311,6 +316,7 @@ class NetworkedApp(MultiAgentApp):
             text("Server stopped.", left, 44, ERROR)
             return
         m, h = server.metrics, server.summary()
+        summary = self.outcome()
         host, port = server.address
         y = section("SERVER (authoritative)", [
             (f"PID {server.pid}   {host}:{port}", TEXT),
@@ -323,10 +329,9 @@ class NetworkedApp(MultiAgentApp):
              ERROR if m.rejected or m.timeouts else TEXT),
             (f"Tick {sim.tick_count}{' (collecting)' if server.tick_open else ''}   "
              f"env version {sim.env.version}", TEXT),
-            (f"Status: {sim.status.value}{'  (running)' if self.running else ''}   "
-             f"{sim.policy.value}", HOVER_COLOR),
-            (f"Arrived {sim.counts()['arrived']}/{len(sim.agents)}   violations "
-             f"{sim.stats.collision_violations}", OK),
+            (f"{summary.label()}{'  (running)' if self.running else ''}",
+             OK if summary.outcome in (TaskOutcome.IN_PROGRESS, TaskOutcome.ALL_ARRIVED) else ERROR),
+            (f"{sim.policy.value}   violations {sim.stats.collision_violations}", HOVER_COLOR),
             (f"Tick RTT median: {m.latency_summary('tick')[1]:.2f} ms", TEXT),
             (f"Frame draw: {self.draw_ms:.2f} ms", MUTED),
         ], left, 44)

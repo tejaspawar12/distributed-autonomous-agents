@@ -489,8 +489,12 @@ class SimulationServer:
     # ---- agent-to-agent routing ---------------------------------------------
     def _on_route(self, event, m, link) -> None:
         target = self.links.get(m.recipient_id)
-        if target is None or target.status != "connected" or m.recipient_id == m.sender_id:
-            return self._reject(event, m, "unknown_recipient", f"{m.recipient_id} is not connected")
+        if target is None or m.recipient_id == m.sender_id:
+            return self._reject(event, m, "unknown_recipient", f"{m.recipient_id} is not a valid recipient")
+        if target.status != "connected":
+            # A known agent that is disconnected (or has not connected yet).
+            return self._reject(event, m, "recipient_unavailable",
+                                f"{m.recipient_id} is {target.status}")
         self._accept(event, m)
         self.agent_messages_routed += 1
         self._forward(m.recipient_id, m)

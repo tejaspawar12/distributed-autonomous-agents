@@ -8,7 +8,7 @@ autonomous agents. Each version adds one capability on top of a tested core.
 | V1 — Virtual Environment Engine | **done** (`v1.0.0`) | Editable 2D grid world: obstacles, start, goal, validation, stats |
 | V2 — Single Autonomous Agent | **done** (`v2.0.0`) | One agent planning with BFS / Dijkstra / A*, executing step by step; benchmark suite |
 | V3 — Multi-Agent Simulation | **done** (`v3.0.0`) | Many agents, a deterministic tick-based simulation engine, collision prevention, scheduling, multi-agent benchmarks, separate concurrency experiment |
-| V4 — Agent Communication System | **done (in review)** | Agents as separate OS processes talking to an authoritative server over TCP (localhost) with a validated JSON protocol; failure handling; communication benchmarks |
+| V4 — Agent Communication System | **done** (`v4.0.0`; `v4.0.1` fixes outcome reporting) | Agents as separate OS processes talking to an authoritative server over TCP (localhost) with a validated JSON protocol; failure handling; communication benchmarks |
 | V5+ | planned | See [Roadmap](#roadmap). Nothing below that heading is implemented. |
 
 Learning backlog (concepts per version, with experiments): [`docs/LEARNING_BACKLOG.md`](docs/LEARNING_BACKLOG.md).
@@ -208,10 +208,20 @@ Each frame is about 190–290 bytes on the wire. A 100×100 snapshot is about
 | Malformed frame or JSON | `decode` | `ERROR` reply; connection kept (if the framing is intact) |
 | Oversized length header | `FrameDecoder` | that connection only is closed |
 | Impersonation / server-only type | identity bound at `REGISTER` | refused (`unauthorized`) |
+| Message to another agent | `AGENT_MESSAGE` routing | `unknown_recipient` if the id does not exist; `recipient_unavailable` if it exists but is not connected |
 | Server shutdown | — | `SHUTDOWN` to every agent, sockets closed, workers joined; terminate/kill only after a bounded wait |
 | Server killed abruptly | agents see their socket close | agents exit by themselves (verified: 0 processes left) |
 | Reconnection | `REGISTER` from a disconnected id | accepted; fresh snapshot with the **authoritative** position; old plan dropped |
 
+- **How the UIs report the end of a run (since v4.0.1).** The *lifecycle*
+  status (`Running` / `Stuck` / `Completed`, where `Completed` only means "no
+  agent holds a plan any more") is kept separate from the *task outcome*
+  (`summarize_outcome` in `simulation.py`). The panel and messages say **All
+  arrived** only when every agent reached its goal. Otherwise they say
+  **Finished incomplete**, with the reason for each agent that didn't arrive:
+  unreachable, disconnected, waiting for a plan, or no goal. Agents that
+  disconnect before reaching their goals are not counted as arrived. Agents
+  that already reached their goals retain their successful arrival status.
 - **Disconnected** means no connection; the agent still occupies its cell.
 - **Unreachable** means no path exists on the static map.
 - **Deadlocked/STUCK** means agents are connected and have plans but
@@ -954,7 +964,7 @@ What the numbers show:
 ## Testing
 
 ```bash
-python -m unittest discover -s tests -v      # 190 tests, ~15 s
+python -m unittest discover -s tests -v      # 201 tests, ~15 s
 ```
 
 | Suite | Tests | Covers |
@@ -969,6 +979,7 @@ python -m unittest discover -s tests -v      # 190 tests, ~15 s
 | `test_concurrency.py` | 12 | thread/process results equal sequential, snapshot isolation, id association, error propagation, clean shutdown, stale-result rejection |
 | `test_protocol.py` (V4) | 13 | round trip, byte-by-byte and split-at-every-position framing, many frames per read, oversized headers, invalid JSON/UTF-8, versions, unknown types, envelope and payload validation, a valid example of every message type |
 | `test_transport.py` (V4) | 9 | real localhost sockets: ephemeral port, request/response, 5 simultaneous clients, invalid vs oversized frames, graceful and abortive disconnects, bounded receive, clean shutdown with every thread joined |
+| `test_status_reporting.py` (v4.0.1) | 11 | task outcome vs lifecycle status (all arrived, unreachable, disconnected, awaiting replanning, stuck, no goal); real multi-agent and networked UIs headless (incl. a killed agent process); `recipient_unavailable` vs `unknown_recipient` |
 | `test_communication.py` (V4) | 18 | worker logic without sockets; real processes: distinct PIDs, PID association, clean exits; **networked traces identical to V3** for 7 scenario/policy cases; invariants after every networked tick; crash keeps its cell; late replies never applied later; duplicates move once; hostile-client probe; reconnection resyncs from authoritative state; end-to-end correlation ids; heartbeat health states; routed agent messages and duplicate filtering; escalating process shutdown |
 
 **Mutation testing** (each safety check disabled on a scratch copy; the suite

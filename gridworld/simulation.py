@@ -129,6 +129,89 @@ class SimulationStats:
     tick_durations_ms: list[float] = field(default_factory=list)
 
 
+class TaskOutcome(Enum):
+    """What the agents achieved, as opposed to ``SimulationStatus`` (lifecycle).
+
+    ``SimulationStatus.COMPLETED`` only means "no agent holds a plan any
+    more"; it says nothing about success. Use ``summarize_outcome`` before
+    telling a user the run "completed".
+    """
+
+    IN_PROGRESS = "In progress"  # lifecycle RUNNING
+    AWAITING_PLAN = "Waiting for plans"  # some agents need (re)planning; not terminal
+    STUCK = "Stuck"  # lifecycle STUCK: agents hold plans but none can move
+    ALL_ARRIVED = "All agents arrived"
+    INCOMPLETE = "Finished incomplete"  # nothing left to run, but some agents did not arrive
+
+
+@dataclass(frozen=True)
+class OutcomeSummary:
+    outcome: TaskOutcome
+    total: int
+    arrived: tuple[str, ...]
+    unreachable: tuple[str, ...]  # no path on the static map
+    unavailable: tuple[str, ...]  # e.g. disconnected agent processes (supplied by caller)
+    awaiting_plan: tuple[str, ...]  # has a goal, no plan, not arrived, still reachable/available
+    no_goal: tuple[str, ...]
+
+    @property
+    def success(self) -> bool:
+        return self.outcome is TaskOutcome.ALL_ARRIVED
+
+    def not_arrived_detail(self) -> str:
+        parts = []
+        for label, ids in (("unreachable", self.unreachable), ("disconnected", self.unavailable),
+                           ("waiting for a plan", self.awaiting_plan), ("no goal", self.no_goal)):
+            if ids:
+                parts.append(f"{len(ids)} {label} ({', '.join(ids)})")
+        return "; ".join(parts)
+
+    def label(self) -> str:
+        counts = f"{len(self.arrived)}/{self.total} arrived"
+        if self.outcome is TaskOutcome.INCOMPLETE:
+            return f"Finished incomplete: {counts}"
+        if self.outcome is TaskOutcome.ALL_ARRIVED:
+            return f"All arrived ({counts})"
+        return f"{self.outcome.value} ({counts})"
+
+
+def summarize_outcome(sim: "Simulation", unavailable: Collection[str] = ()) -> OutcomeSummary:
+    """Classify every agent and derive the task outcome. Pure: reads only.
+
+    ``unavailable``: agents the caller knows cannot act (e.g. their process
+    disconnected). Agents that disconnect before reaching their goals are not
+    counted as arrived (the simulation still holds their last authoritative
+    position). Agents that already reached their goals retain their
+    successful arrival status.
+    """
+    unavailable_set = set(unavailable)
+    arrived, unreachable, gone, awaiting, no_goal = [], [], [], [], []
+    for agent in sim.agents:
+        aid = agent.agent_id
+        if agent.state is AgentState.ARRIVED:
+            arrived.append(aid)
+        elif aid in unavailable_set:
+            gone.append(aid)
+        elif agent.state is AgentState.UNREACHABLE:
+            unreachable.append(aid)
+        elif agent.goal is None:
+            no_goal.append(aid)
+        elif not agent.has_plan:
+            awaiting.append(aid)
+    if sim.status is SimulationStatus.RUNNING:
+        outcome = TaskOutcome.IN_PROGRESS
+    elif sim.status is SimulationStatus.STUCK:
+        outcome = TaskOutcome.STUCK
+    elif awaiting:
+        outcome = TaskOutcome.AWAITING_PLAN
+    elif sim.agents and len(arrived) == len(sim.agents):
+        outcome = TaskOutcome.ALL_ARRIVED
+    else:
+        outcome = TaskOutcome.INCOMPLETE
+    return OutcomeSummary(outcome, len(sim.agents), tuple(arrived), tuple(unreachable),
+                          tuple(gone), tuple(awaiting), tuple(no_goal))
+
+
 def find_violations(
     env: GridEnvironment,
     agents: list[Agent] | tuple[Agent, ...],

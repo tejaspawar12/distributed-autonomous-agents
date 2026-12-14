@@ -28,7 +28,9 @@ from gridworld.multi_agent_evaluation import (
 )
 from gridworld.pathfinding import ALGORITHMS
 from gridworld.scheduling import SchedulingPolicy
-from gridworld.simulation import Simulation, SimulationError, SimulationStatus
+from gridworld.simulation import (
+    Simulation, SimulationError, SimulationStatus, TaskOutcome, summarize_outcome,
+)
 
 TICK_RATES = (1, 2, 4, 8, 15, 30, 60)  # simulation ticks per second
 MAX_TICKS_PER_FRAME = 10  # keeps the UI responsive if a frame is slow
@@ -121,14 +123,33 @@ class MultiAgentApp(GridWorldApp):
                          "simulation paused. Press P to replan.", error=True)
         elif result.status is SimulationStatus.COMPLETED:
             self.running = False
-            c = self.sim.counts()
-            self._notify(f"Completed at tick {self.sim.tick_count}: {c['arrived']}/{c['total']} "
-                         f"arrived, {c['unreachable']} unreachable.")
+            self._notify_outcome()
         elif result.status is SimulationStatus.STUCK:
             self.running = False
             cycles = ", ".join(" -> ".join(cyc + (cyc[0],)) for cyc in result.circular_waits)
             detail = f" Circular wait: {cycles}." if cycles else " Blocked by stationary agents."
             self._notify(f"Stuck at tick {self.sim.tick_count}: no agent can move.{detail}",
+                         error=True)
+
+    def unavailable_agents(self) -> tuple[str, ...]:
+        """Agents that cannot act (none in-process; networked mode overrides)."""
+        return ()
+
+    def outcome(self):
+        return summarize_outcome(self.sim, self.unavailable_agents())
+
+    def _notify_outcome(self) -> None:
+        """Report the end of a run without calling an incomplete run 'completed'."""
+        summary = self.outcome()
+        tick = self.sim.tick_count
+        if summary.success:
+            self._notify(f"All {summary.total} agents arrived at tick {tick}.")
+        elif summary.outcome is TaskOutcome.AWAITING_PLAN:
+            self._notify(f"Tick {tick}: agents waiting for a plan: "
+                         f"{', '.join(summary.awaiting_plan)}. Press P.", error=True)
+        else:
+            self._notify(f"Finished incomplete at tick {tick}: {len(summary.arrived)}/"
+                         f"{summary.total} arrived. Not arrived: {summary.not_arrived_detail()}.",
                          error=True)
 
     # ------------------------------------------------------------------ #
@@ -451,11 +472,13 @@ class MultiAgentApp(GridWorldApp):
         s = sim.stats
         durations = s.tick_durations_ms[-200:]
         med = statistics.median(durations) if durations else 0.0
-        status = sim.status.value if sim.tick_count or c["active"] else "Ready"
+        summary = self.outcome()
+        status = summary.label() if sim.tick_count or c["active"] else "Ready"
         cycles = len(sim.last_tick.circular_waits) if sim.last_tick else 0
-        status_color = ERROR if sim.status is SimulationStatus.STUCK else OK
+        status_color = OK if summary.outcome in (TaskOutcome.IN_PROGRESS, TaskOutcome.ALL_ARRIVED) \
+            else ERROR
         y = section("SIMULATION", [
-            (f"Status: {status}{'  (running)' if self.running else ''}", status_color),
+            (f"{status}{'  (running)' if self.running else ''}", status_color),
             (f"Tick: {sim.tick_count}    Rate: {self.tick_rate}/s", TEXT),
             (f"Policy: {sim.policy.value}", HOVER_COLOR),
             (f"Agents: {c['total']}  active {c['active']}  arrived {c['arrived']}", TEXT),
