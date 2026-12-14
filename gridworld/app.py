@@ -570,7 +570,7 @@ class GridWorldApp:
                 ("X", "reset agent"),
                 ("- / =", "speed - / +"),
                 ("E", "toggle explored cells"),
-                ("M", "multi-agent mode"),
+                ("M", "multi / networked mode"),
             )),
         ):
             text(title, right, ry, MUTED)

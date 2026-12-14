@@ -53,6 +53,7 @@ outside intervention):
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -105,6 +106,7 @@ class TickResult:
     circular_waits: tuple[tuple[str, ...], ...]  # cycles in the wait-for graph
     status: SimulationStatus
     duration_ms: float
+    silent: tuple[str, ...] = ()  # agents with a plan that did not propose (V4: no reply)
 
 
 @dataclass
@@ -123,6 +125,7 @@ class SimulationStats:
     invalidations: int = 0  # plans dropped because the environment changed
     prolonged_block_events: int = 0  # times an agent reached block_threshold waits
     circular_wait_ticks: int = 0  # ticks in which the wait-for graph had a cycle
+    missed_proposals: int = 0  # V4: agents with a plan that sent no proposal in time
     tick_durations_ms: list[float] = field(default_factory=list)
 
 
@@ -388,8 +391,17 @@ class Simulation:
     # ------------------------------------------------------------------ #
     # Simulation tick
     # ------------------------------------------------------------------ #
-    def tick(self) -> TickResult:
-        """Advance the whole simulation by one discrete time step."""
+    def tick(self, participants: Collection[str] | None = None) -> TickResult:
+        """Advance the whole simulation by one discrete time step.
+
+        ``participants`` (V4): if given, only these agents propose a move this
+        tick; every other agent with a valid plan stays put, as if it had
+        not answered (recorded as a wait with reason "no proposal"). Which
+        agents are in the set is decided by the caller (e.g. which network
+        replies arrived before the deadline); the order of the set does not
+        matter, because resolution always follows registration order and the
+        scheduling policy. ``None`` keeps the V3 behaviour (everyone proposes).
+        """
         t0 = time.perf_counter()
         env = self._env
         agents = self._agents
@@ -411,9 +423,14 @@ class Simulation:
 
         # 3. Proposals (read-only).
         proposals: dict[str, Position] = {}
+        silent: list[str] = []
         for aid, agent in agents.items():
             target = agent.next_move()
-            if target is not None:
+            if target is None:
+                continue
+            if participants is not None and aid not in participants:
+                silent.append(aid)  # stays put; still occupies its cell
+            else:
                 proposals[aid] = target
 
         rejections: list[Rejection] = []
@@ -490,6 +507,10 @@ class Simulation:
             if r.blocker is not None:
                 wait_for[r.agent_id] = r.blocker
         cycles = _wait_for_cycles(wait_for)
+        for aid in silent:
+            agents[aid].record_wait("no proposal received this tick")
+            if agents[aid].consecutive_waits == self.block_threshold:
+                stats.prolonged_block_events += 1
 
         violations = find_violations(env, self.agents, previous)
         stats.collision_violations += len(violations)
@@ -507,10 +528,13 @@ class Simulation:
         stats.rejected_proposals += len(rejections)
         stats.invalidations += len(invalidated)
         stats.circular_wait_ticks += bool(cycles)
+        stats.missed_proposals += len(silent)
 
         if not any(a.has_plan for a in agents.values()):
             status = SimulationStatus.COMPLETED
-        elif not moves and not invalidated:
+        elif not moves and not invalidated and not silent:
+            # Fixed point only if everyone who could move actually proposed:
+            # a missing network reply is not proof that nobody can move.
             status = SimulationStatus.STUCK
         else:
             status = SimulationStatus.RUNNING
@@ -527,6 +551,7 @@ class Simulation:
             circular_waits=tuple(cycles),
             status=status,
             duration_ms=duration_ms,
+            silent=tuple(silent),
         )
         self.last_tick = result
         return result

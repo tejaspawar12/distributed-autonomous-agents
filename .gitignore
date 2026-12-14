@@ -1,3 +1,6 @@
 .venv/
 __pycache__/
 *.pyc
+# communication logs (optional, generated at runtime)
+*.jsonl
+logs/

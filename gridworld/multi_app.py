@@ -266,7 +266,7 @@ class MultiAgentApp(GridWorldApp):
         if key in V1_KEYS:
             super()._on_key(key)
         elif key == pygame.K_m:
-            self.next_mode = "single"
+            self.next_mode = "networked"
             self._running = False
         elif key in scenarios:
             self.load_scenario(scenarios[key]())
@@ -512,7 +512,7 @@ class MultiAgentApp(GridWorldApp):
             ("SCENARIOS", (
                 ("4 / 5 / 6", "open/cross/head-on"),
                 ("7 / 8 / 9", "queue/wall/random"),
-                ("M / Esc", "single mode / quit"),
+                ("M / Esc", "networked / quit"),
             )),
         ):
             text(title, right, ry, MUTED)

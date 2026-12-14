@@ -7,15 +7,387 @@ autonomous agents. Each version adds one capability on top of a tested core.
 |---|---|---|
 | V1 — Virtual Environment Engine | **done** (`v1.0.0`) | Editable 2D grid world: obstacles, start, goal, validation, stats |
 | V2 — Single Autonomous Agent | **done** (`v2.0.0`) | One agent planning with BFS / Dijkstra / A*, executing step by step; benchmark suite |
-| V3 — Multi-Agent Simulation | **done (in review)** | Many agents, a deterministic tick-based simulation engine, collision prevention, scheduling, multi-agent benchmarks, separate concurrency experiment |
-| V4+ | planned | See [Roadmap](#roadmap). Nothing below that heading is implemented. |
+| V3 — Multi-Agent Simulation | **done** (`v3.0.0`) | Many agents, a deterministic tick-based simulation engine, collision prevention, scheduling, multi-agent benchmarks, separate concurrency experiment |
+| V4 — Agent Communication System | **done (in review)** | Agents as separate OS processes talking to an authoritative server over TCP (localhost) with a validated JSON protocol; failure handling; communication benchmarks |
+| V5+ | planned | See [Roadmap](#roadmap). Nothing below that heading is implemented. |
 
-> **V3 is a local, centrally orchestrated simulation.** One Python process owns
-> every agent and decides every move. It is *not* a distributed system: agents
-> do not communicate, there is no network, and the only parallelism is in a
-> separate planning experiment.
+Learning backlog (concepts per version, with experiments): [`docs/LEARNING_BACKLOG.md`](docs/LEARNING_BACKLOG.md).
+
+> **V4 is still a single-machine system.** Agents are real, isolated processes
+> that communicate only through messages, but they all run on one computer
+> under one central server. Multi-machine deployment is V5.
 
 ---
+
+## What V4 adds: agents as communicating processes
+
+V4 moves agents out of the simulator's memory and into **separate operating-system
+processes** that talk to an **authoritative server** over **TCP on 127.0.0.1**.
+
+| | V3 | V4 (this version) | V5 (planned) |
+|---|---|---|---|
+| Where agents live | Python objects in one process | one OS process per agent, own PID and memory | processes on different physical machines |
+| How they interact | direct method calls on shared objects | explicit JSON messages over TCP (loopback) | messages over a real network |
+| Shared memory | yes | **none**: each agent rebuilds the map from a snapshot | none |
+| Failure modes | none (one process) | crashed/slow/disconnected agents, malformed/late/duplicate messages | plus network partitions, clock skew, security |
+| Who decides moves | the `Simulation` | still the `Simulation`, inside the server | to be designed |
+
+V4 is **not** a distributed system: everything runs on one machine, there is a
+single central server, and there is no consensus or decentralised state.
+Communication does **not** solve deadlocks: the head-on and four-way scenarios
+end STUCK exactly as in V3.
+
+**Implemented**
+- `examples/tcp_server.py` / `tcp_client.py`: a 60-line, two-process TCP
+  example with length-prefixed JSON, for study.
+- A versioned, length-prefixed JSON **protocol** with strict validation
+  (`gridworld/communication/protocol.py`).
+- A threaded **TCP transport** with a single-owner inbox queue
+  (`transport.py`).
+- An **authoritative server** wrapping the V3 `Simulation` (`server.py`).
+- **Agent worker processes** that plan locally with the V2 algorithms
+  (`worker.py`).
+- A **process manager** with bounded, escalating shutdown
+  (`process_manager.py`).
+- Structured **communication metrics** and a bounded event log (`metrics.py`).
+- A **communication benchmark** (`benchmark_communication.py`, scenarios A–I).
+- A **networked UI mode** (`python main.py --networked`).
+
+### Architecture
+
+```
+  ┌──────────────── one machine, loopback only (127.0.0.1) ────────────────────┐
+  │                                                                            │
+  │  agent process A1 (pid …)        ┌──────── server process ─────────────┐   │
+  │  ┌──────────────────────┐  TCP   │ accept thread                        │   │
+  │  │ worker.py            │◄──────►│ reader thread per connection ──┐     │   │
+  │  │  local GridEnvironment│ JSON   │   (decode + validate only)     │     │   │
+  │  │  local Agent (V2/V3) │ frames │                                ▼     │   │
+  │  │  plans with BFS/A*…  │        │                   inbox: queue.Queue │   │
+  │  └──────────────────────┘        │                                │     │   │
+  │  agent process A2 … An  ◄───────►│ owner thread (benchmark or UI loop):  │   │
+  │                                  │   SimulationServer ─► V3 Simulation   │   │
+  │                                  │   (only writer of positions/env;     │   │
+  │                                  │    only sender on sockets)           │   │
+  │                                  └──────────────────────────────────────┘   │
+  │  AgentProcessManager (in the server process) spawns / stops agent processes │
+  └────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Module | Responsibility |
+|---|---|
+| `communication/protocol.py` | framing, envelope, message types, per-type validation (no networking) |
+| `communication/transport.py` | sockets, accept/reader threads, inbox queue, bounded sends |
+| `communication/server.py` | registration, identity, snapshots, planning and tick phases, proposal validation, routing, heartbeats |
+| `communication/worker.py` | one agent: local snapshot, local planning, proposals, applying committed results |
+| `communication/process_manager.py` | spawn, PID tracking, bounded shutdown (exit → terminate → kill), reaping |
+| `communication/metrics.py` | counters, latencies, bounded recent-event buffer, optional JSONL log |
+| `communication/evaluation.py` | networked scenario runner, V3 comparison, protocol probe |
+| `network_app.py` | networked Pygame mode |
+| `simulation.py` (V3, extended) | `tick(participants=...)`: agents that did not reply stay put |
+
+**Why threads and a queue, not asyncio.** The V3 engine and the Pygame loop
+are synchronous. A reader thread per connection plus one inbox queue keeps
+every network detail away from the simulation: exactly one owner thread
+changes state and sends, so no locks are needed around the simulation.
+asyncio would scale to many more connections but would push async code
+through the server and complicate the UI loop. For tens of localhost
+connections, threads are the simpler reliable choice.
+
+### Protocol
+
+Four separate layers:
+- **TCP (transport):** a reliable, ordered stream of *bytes*. It does not
+  preserve message boundaries.
+- **Framing:** each message is a 4-byte big-endian length followed by that
+  many bytes. `FrameDecoder` handles partial headers, partial payloads and
+  several messages in one read.
+- **JSON (serialisation):** data only. Never pickle, so decoding can't
+  execute code.
+- **Application protocol:** the envelope and message rules below (version 1;
+  maximum message size 1 MiB, enforced as soon as the length header arrives).
+
+Envelope, on every message: `protocol_version`, `message_id` (`<sender>-<n>`),
+`message_type`, `sender_id`, `recipient_id`, `tick_id`, `environment_version`,
+`correlation_id` (the id of the message being answered) and `payload`. Unknown
+fields, unknown types, other versions, malformed ids and coordinates, invalid
+UTF-8 and invalid JSON are all rejected.
+
+| Message | From → to | Payload | Reply / effect |
+|---|---|---|---|
+| `REGISTER` | agent → server | `pid`, `algorithm` | `REGISTER_ACK` + `ENVIRONMENT_SNAPSHOT`, or `ERROR` and close (unknown id, already connected) |
+| `ENVIRONMENT_SNAPSHOT` | server → agent | `rows`, `cols`, `obstacles`, `position`, `goal`, `algorithm` (+ `environment_version`) | the agent rebuilds its private map |
+| `PLAN_REQUEST` | server → agent | — (+ version) | `PLAN_RESULT` |
+| `PLAN_RESULT` | agent → server | `found`, `path`, `planning_ms`, `nodes_explored` | server validates the path and adopts it; `ERROR` if stale or invalid |
+| `TICK_REQUEST` | server → agent | — (+ `tick_id`, version) | `MOVE_PROPOSAL` before the deadline |
+| `MOVE_PROPOSAL` | agent → server | `target` (next cell or null) | collected; `ERROR` if late, stale, duplicate or not the declared plan |
+| `TICK_RESULT` | server → agent | `outcome` (MOVED / REJECTED / NO_PROPOSAL / IDLE), authoritative `position`, `reason`, `state` | the agent updates local state from it |
+| `AGENT_MESSAGE` | agent → server → agent | `kind` (position / destination / intention / status), small `data` | routed, sender preserved; recipient replies `MESSAGE_ACK`. Informational only. |
+| `HEARTBEAT` / `HEARTBEAT_ACK` | server ↔ agent | `seq` | liveness |
+| `SHUTDOWN` / `DISCONNECT` | server → agent / agent → server | `reason` | close |
+| `ERROR` | either | `code`, `detail` | — |
+
+`ASSIGN_GOAL` and `STATE_UPDATE` from the original sketch were not needed: the
+goal travels in the snapshot, and each agent's authoritative position travels
+in its `TICK_RESULT`.
+
+**Actual messages** from one movement, captured from a live exchange (the
+`correlation_id` chain lets you trace it end to end):
+
+```
+A1 -> SERVER  {"protocol_version":1,"message_id":"A1-1","message_type":"REGISTER","sender_id":"A1","recipient_id":"SERVER","tick_id":null,"environment_version":null,"correlation_id":null,"payload":{"pid":4242,"algorithm":"A*"}}
+SERVER -> A1  {..."message_id":"SERVER-1","message_type":"REGISTER_ACK",..."correlation_id":"A1-1","payload":{"server_pid":28289,"tick":0}}
+SERVER -> A1  {..."message_id":"SERVER-2","message_type":"ENVIRONMENT_SNAPSHOT",..."environment_version":0,...,"payload":{"rows":5,"cols":5,"obstacles":[],"position":[0,0],"goal":[0,4],"algorithm":"A*"}}
+SERVER -> A1  {..."message_id":"SERVER-3","message_type":"PLAN_REQUEST",..."environment_version":0,...,"payload":{}}
+A1 -> SERVER  {..."message_id":"A1-2","message_type":"PLAN_RESULT",..."environment_version":0,"correlation_id":"SERVER-3","payload":{"found":true,"path":[[0,0],[0,1],[0,2],[0,3],[0,4]],"planning_ms":0.031,"nodes_explored":5}}
+SERVER -> A1  {..."message_id":"SERVER-4","message_type":"TICK_REQUEST",..."tick_id":1,"environment_version":0,...}
+A1 -> SERVER  {..."message_id":"A1-3","message_type":"MOVE_PROPOSAL",..."tick_id":1,"environment_version":0,"correlation_id":"SERVER-4","payload":{"target":[0,1]}}
+SERVER -> A1  {..."message_id":"SERVER-6","message_type":"TICK_RESULT",..."tick_id":1,"environment_version":0,"correlation_id":"A1-3","payload":{"outcome":"MOVED","position":[0,1],"reason":null,"state":"Moving"}}
+```
+
+Each frame is about 190–290 bytes on the wire. A 100×100 snapshot is about
+100 kB, so far below the 1 MiB limit.
+
+### Sequence: start-up and one tick
+
+```
+ agent process                    server (owner thread)              V3 Simulation
+     │── TCP connect ───────────────►│
+     │── REGISTER (pid) ────────────►│ identity check (known id, not already connected)
+     │◄── REGISTER_ACK ──────────────│
+     │◄── ENVIRONMENT_SNAPSHOT (v) ──│
+     │◄── PLAN_REQUEST (v) ──────────│
+     │  plan locally (BFS/Dijkstra/A*)
+     │── PLAN_RESULT (path, v) ─────►│ is_valid_path? adopt_plan(path, v) ──► server-side Agent READY
+     │◄── TICK_REQUEST (t, v) ───────│ (only to connected agents with a valid plan)
+     │── MOVE_PROPOSAL (t, v, cell) ►│ checks: open tick? same version? first proposal?
+     │                               │         = next cell of the declared plan?
+     │                               │ deadline or all replies in
+     │                               │── tick(participants) ───────────────►│ V3 rules, policy order
+     │                               │◄─ moves / rejections ────────────────│ invariants checked
+     │◄── TICK_RESULT (outcome, pos)─│
+     │  local position := authoritative position
+```
+
+### Ownership, synchronization and the networked tick
+
+- **Authoritative state:** only the server's owner thread changes positions
+  (inside `Simulation.tick`) or the environment (`server.add_obstacle`, which
+  uses V3's reserved-cell checks). Agents cannot edit the world.
+- **Three separate clocks:**
+  - `environment_version` changes on every map edit;
+  - `tick_id` is the simulation step;
+  - the agent's local state is a copy that is only ever replaced from server
+    messages.
+- **Environment changes:** the server sends a fresh full snapshot to every
+  connected agent. Plans tied to the old version become invalid, so the next
+  tick invalidates them before anyone moves, and replies with the old version
+  are rejected. Agents then replan on request. Full snapshots were chosen over
+  deltas for correctness; they cost about 0.4 ms for 8 agents.
+- **Proposals are requests.** An agent's local position advances only when a
+  `TICK_RESULT` says `MOVED`. A mismatch is resolved in the server's favour.
+- **Arrival order cannot change outcomes.** The set of agents whose valid
+  proposals arrived before the deadline is passed to `Simulation.tick`, which
+  resolves conflicts in registration order and by scheduling policy. If every
+  agent answers in time, the move trace is identical to the in-process V3 run.
+  The benchmark and tests verify this for every scenario.
+- **Non-determinism is confined to timing.** Whether a reply misses the
+  deadline depends on the network and scheduler. Once the set of valid
+  proposals is fixed, resolution is deterministic.
+
+### Failure handling
+
+| Situation | Detected by | Behaviour |
+|---|---|---|
+| Agent process crashes or disconnects | reader thread sees EOF/reset | marked `disconnected`; plan dropped; **keeps occupying its last cell** (others are refused entry); no more requests |
+| Agent replies late | tick deadline (`proposal_timeout`) | stays put that tick (`NO_PROPOSAL`); the late proposal is rejected as `late` and never applied to a later tick |
+| Duplicate message | per-connection set of recent `message_id`s, plus one proposal per agent per tick | refused (`duplicate`) |
+| Stale message | `tick_id` / `environment_version` mismatch | refused (`late`, `stale_tick`, `stale_version`) |
+| Proposal off the declared plan | compared with the server's copy of the plan | refused (`plan_mismatch`) |
+| Invalid path in `PLAN_RESULT` | `is_valid_path` | refused (`bad_plan`) |
+| Malformed frame or JSON | `decode` | `ERROR` reply; connection kept (if the framing is intact) |
+| Oversized length header | `FrameDecoder` | that connection only is closed |
+| Impersonation / server-only type | identity bound at `REGISTER` | refused (`unauthorized`) |
+| Server shutdown | — | `SHUTDOWN` to every agent, sockets closed, workers joined; terminate/kill only after a bounded wait |
+| Server killed abruptly | agents see their socket close | agents exit by themselves (verified: 0 processes left) |
+| Reconnection | `REGISTER` from a disconnected id | accepted; fresh snapshot with the **authoritative** position; old plan dropped |
+
+- **Disconnected** means no connection; the agent still occupies its cell.
+- **Unreachable** means no path exists on the static map.
+- **Deadlocked/STUCK** means agents are connected and have plans but
+  nobody can move.
+
+**Heartbeats:** every 1 s (configurable) the server sends `HEARTBEAT`, and
+each agent's health is responsive, unresponsive (no `HEARTBEAT_ACK` within the
+timeout) or disconnected. A timeout is evidence, not proof: the process may be
+alive but busy, as the delayed-response test shows.
+
+**Not claimed:** exactly-once delivery (TCP delivers bytes reliably per
+connection; duplicates are filtered, but lost connections lose in-flight
+messages), fault tolerance of the server itself (a single point of failure),
+or recovery of a crashed agent's navigation.
+
+### Security (local research defaults, not production)
+
+- The server binds to `127.0.0.1` only. Firewalls stay untouched.
+- Every message is validated. Sizes are capped. There is no pickle, no `eval`
+  and no code execution.
+- Each connection is bound to one registered identity: no impersonation, no
+  duplicate identities, and no server-only message types from agents.
+- **Out of scope:** authentication (any local process can claim a free agent
+  id), encryption (TLS), and remote access. These belong to V5, with real
+  authorization.
+
+### Networked mode controls (`python main.py --networked`, or `M` twice)
+
+| Key | Action |
+|---|---|
+| `4`–`9` | load a scenario: starts one process per agent |
+| `P` / `Shift+P` | `PLAN_REQUEST` to all / the selected agent |
+| `Space` / `N` | run / one networked tick |
+| `K` | kill the selected agent's process (live disconnection demo) |
+| `1` + click/drag, `G`, `C`, arrows | authoritative edits; every agent gets a new snapshot |
+| `3` + click | new goal for the selected agent (new snapshot) |
+| `A`, `S`, `-` `=`, `V`, `X` | algorithm, policy, tick rate, paths, reset (as in V3) |
+| `M` / `Esc` | single-agent mode / quit (all agent processes are stopped) |
+
+The panel shows:
+- **Server:** PID, address, connected / unresponsive / disconnected agents,
+  messages and bytes in each direction, rejections, timeouts, tick,
+  environment version and median tick round trip.
+- **Selected agent:** PID, health, authoritative position, goal, algorithm,
+  last message sent and received, last round trip and heartbeat age.
+- **Message log:** the last 9 messages, from a bounded 200-event buffer.
+
+Grey agents are disconnected; a purple ring means unresponsive.
+
+### Commands
+
+```bash
+python examples/tcp_server.py        # terminal 1
+python examples/tcp_client.py        # terminal 2
+
+python main.py --networked           # networked UI (server + agent processes)
+python benchmark_communication.py    # A–I, ~25 s; --repeats 5 --max-agents 25
+python -m unittest discover -s tests -v
+```
+
+To log every message as JSON lines for tracing, use
+`run_networked_scenario(..., log_path="comm.jsonl")`; `*.jsonl` is ignored by
+git.
+
+### Communication benchmark
+
+**Method:**
+- Baseline A is the in-process V3 run; baseline B runs the same
+  `MultiScenario` with one OS process per agent over TCP.
+- Both get identical layouts, starts, goals, algorithms, policies and
+  collision rules.
+- Every phase is timed separately with `perf_counter`/`monotonic` (see
+  `communication/evaluation.py`).
+- The median of 3 repeats is reported. Outcomes and traces must be identical
+  across repeats.
+- **Round-trip time (RTT)** is the server-side time from sending a request
+  to receiving its reply. It includes the agent's processing time and is not
+  one-way latency.
+- Fault-injection runs (F, G) are reported separately.
+
+Environment: Apple M5 Max (18 logical CPUs), macOS 26.7.1, CPython 3.14.5
+(standard GIL build), `spawn`, TCP over 127.0.0.1.
+
+#### A–E: correctness and V3 vs V4 (scenario names are the V3 definitions reused)
+
+V4 letters map to V3 scenario names:
+- **V4 A** (1 agent) and **V4 B** (8 independent agents) both use V3
+  "A independent".
+- **V4 C** (intersection) uses V3 "B" and "B2".
+- **V4 D** (head-on) uses V3 "C".
+- **V4 E** (dynamic environment) uses V3 "E".
+
+| Scenario | Policy | Outcome (V4 / V3) | Ticks | Trace = V3 | PIDs verified | Violations | Startup ms | Planning ms (V4 wall / agents' compute) | V3 planning ms | Tick ms V4 median/p95 | Tick ms V3 median | Tick RTT ms median/p95 | Msgs | Bytes | Shutdown ms |
+|---|---|---|---:|---|---|---:|---:|---|---:|---|---:|---|---:|---:|---:|
+| A independent (1 agents, 20x20) | Fixed priority | COMPLETED / COMPLETED | 19 | yes | yes | 0 | 86 | 0.61 / 0.08 | 0.19 | 0.343 / 0.430 | 0.0115 | 0.241 / 0.305 | 63 | 14,183 | 184 |
+| A independent (8 agents, 20x20) | Fixed priority | COMPLETED / COMPLETED | 19 | yes | yes | 0 | 133 | 1.73 / 0.76 | 0.70 | 1.219 / 1.931 | 0.0609 | 0.644 / 1.376 | 504 | 114,087 | 163 |
+| B shared intersection (2 agents) | Fixed priority | COMPLETED / COMPLETED | 12 | yes | yes | 0 | 86 | 0.60 / 0.09 | 0.16 | 0.476 / 0.563 | 0.0204 | 0.312 / 0.416 | 78 | 19,009 | 182 |
+| B shared intersection (2 agents) | Round robin | COMPLETED / COMPLETED | 12 | yes | yes | 0 | 86 | 0.62 / 0.09 | 0.16 | 0.471 / 0.558 | 0.0187 | 0.317 / 0.385 | 78 | 19,009 | 183 |
+| B2 four-way intersection (4 agents) | Fixed priority | STUCK / STUCK | 6 | yes | yes | 0 | 103 | 0.88 / 0.19 | 0.22 | 0.928 / 0.990 | 0.0378 | 0.598 / 0.772 | 96 | 24,717 | 183 |
+| B2 four-way intersection (4 agents) | Round robin | STUCK / STUCK | 6 | yes | yes | 0 | 104 | 0.83 / 0.19 | 0.22 | 0.974 / 1.030 | 0.0377 | 0.641 / 0.782 | 96 | 24,717 | 183 |
+| C head-on corridor (2 agents) | Fixed priority | STUCK / STUCK | 8 | yes | yes | 0 | 87 | 0.62 / 0.11 | 0.17 | 0.550 / 0.573 | 0.0229 | 0.362 / 0.424 | 60 | 14,160 | 184 |
+| E dynamic obstacle (4 agents) | Fixed priority | COMPLETED / COMPLETED | 41 | yes | yes | 0 | 101 | 2.54 / 0.31 | 1.55 | 0.593 / 0.979 | 0.0283 | 0.332 / 0.664 | 464 | 111,724 | 161 |
+
+#### Where the time goes (V4 B: 8 agents, 19 ticks)
+
+| Phase | ms |
+|---|---:|
+| spawn processes (start() calls) | 10.75 |
+| spawn -> all registered (interpreter start, imports, connect, REGISTER) | 134.23 |
+| initial snapshot serialise + send (server side) | 0.39 |
+| planning phase wall (request -> all results) | 1.82 |
+| all ticks: proposal collection | 19.42 |
+| all ticks: V3 conflict resolution (Simulation.tick) | 1.48 |
+| all ticks: sending TICK_RESULTs | 4.87 |
+| all ticks: total wall | 25.84 |
+| shutdown (SHUTDOWN, close, join workers) | 161.90 |
+| JSON encode, server total | 1.36 |
+| JSON decode, server total | 2.35 |
+| V3 in-process: whole run (plan + all ticks) | 2.26 |
+
+Messages: 336 sent / 168 received; bytes 76,827 / 37,261; by type sent {'REGISTER_ACK': 8, 'ENVIRONMENT_SNAPSHOT': 8, 'PLAN_REQUEST': 8, 'TICK_REQUEST': 152, 'TICK_RESULT': 152, 'SHUTDOWN': 8}
+
+#### F, G, H: failures (fault injection; not performance data)
+
+- **F (crash):** A3 exits abruptly (exit code 17) at tick 4 in the
+  5-agent one-way bottleneck.
+  - The server marks it disconnected and keeps it in its cell.
+  - The other 4 agents keep being served and arrive; the run ends
+    FINISHED_INCOMPLETE (4/5 arrived).
+  - 0 violations.
+- **G (late reply):** A2 sleeps 0.6 s at tick 3 against a 0.2 s deadline.
+  - It misses 2 ticks (2 timeouts), and its 2 late proposals are rejected.
+  - Makespan is 21 instead of 19. Late messages were never applied to a
+    later tick. 0 violations.
+- **H (hostile client):** all of these were refused:
+  - 5 invalid frames: bad JSON, bad UTF-8, unknown type, wrong version,
+    oversized;
+  - 2 unauthorized messages: impersonation and a server-only type;
+  - 1 duplicate registration, 1 teleporting path, 1 stale version,
+    2 duplicate proposals and 1 late proposal.
+
+  The probing agent moved exactly once. Only its connection was dropped, its
+  cell stayed occupied, and the server kept serving the real agent.
+
+#### I: scaling persistent agent processes (V3 scenario F layouts, 64×64, seed 1)
+
+| Agent processes | Outcome | Trace = V3 | Startup ms | Planning ms | Tick ms median/p95 | V3 tick ms median | Tick RTT ms median/p95 | Msgs/s | Worker RSS MB (median / total) | Server max RSS MB | Server CPU s | Workers CPU s | Shutdown ms | Clean exits |
+|---:|---|---|---:|---:|---|---:|---|---:|---|---:|---:|---:|---:|---|
+| 1 | COMPLETED | yes | 82 | 1.46 | 0.327 / 0.397 | 0.0115 | 0.228 / 0.288 | 8,454 | 24.8 / 25 | 28 | 0.01 | 0.08 | 179 | yes |
+| 2 | COMPLETED | yes | 86 | 1.28 | 0.409 / 0.506 | 0.0156 | 0.243 / 0.343 | 13,006 | 24.8 / 50 | 28 | 0.02 | 0.16 | 162 | yes |
+| 5 | COMPLETED | yes | 113 | 1.45 | 0.467 / 1.167 | 0.0282 | 0.298 / 0.847 | 16,241 | 24.8 / 124 | 29 | 0.04 | 0.42 | 153 | yes |
+| 10 | STUCK | yes | 151 | 2.45 | 0.827 / 2.353 | 0.0557 | 0.428 / 1.559 | 20,806 | 25.1 / 251 | 29 | 0.07 | 0.88 | 130 | yes |
+| 25 | STUCK | yes | 295 | 4.93 | 1.677 / 4.119 | 0.1276 | 0.645 / 2.792 | 25,596 | 25.1 / 627 | 30 | 0.21 | 2.34 | 188 | yes |
+| 50 | STUCK | yes | 613 | 9.26 | 2.836 / 5.391 | 0.2366 | 1.050 / 3.813 | 27,268 | 25.1 / 1256 | 35 | 0.51 | 5.22 | 199 | yes |
+
+**Interpretation:**
+- **Correctness is preserved.** Every scenario produced the same trace as
+  in-process V3, there were 0 violations in every run, and all workers
+  exited cleanly.
+- **Communication costs 12–30× per tick.** A networked tick takes
+  0.33–2.8 ms versus 0.01–0.24 ms in-process. Collecting proposals dominates
+  (19 of 26 ms over the B run). V3 conflict resolution is only about 1.5 ms of
+  that, and JSON encode plus decode is about 3.7 ms in total.
+- **Process start-up dominates short runs.** Reaching "all registered" takes
+  about 82 ms for 1 agent and 613 ms for 50, because each process starts an
+  interpreter and imports the package. Agent CPU (5.2 s for 50 agents) is
+  mostly this start-up. The whole 8-agent run takes 2.3 ms in-process versus
+  134 ms of process start-up alone in V4.
+- **Memory:** about 25 MB of RSS per agent process, so 50 agents ≈ 1.26 GB.
+  One OS process per agent does not scale to thousands. V5 will need a
+  different design, such as many agents per process or lighter runtimes.
+- **Shutdown takes about 160–200 ms.** This is mostly reader threads noticing
+  the stop within their 0.2 s poll interval.
+- **The purpose of V4 is not speed.** It is process isolation, explicit
+  messages, failure handling and a foundation for V5. These measurements say
+  exactly what that isolation costs.
 
 ## What V3 adds
 
@@ -43,7 +415,7 @@ autonomous agents. Each version adds one capability on top of a tested core.
 - **Multi-agent UI mode.** Press `M`, or start with `--multi`. All V1/V2
   features remain in single-agent mode.
 
-## Architecture
+## V3: Architecture
 
 ```
   main.py ─► app.py (V2 single-agent UI) ◄─subclass── multi_app.py (V3 multi-agent UI)
@@ -76,7 +448,7 @@ Dependencies point downward; there are no import cycles. Only `app.py` and
 | `gridworld/app.py` / `multi_app.py` | Pygame UI for single-agent / multi-agent mode. |
 | `benchmark*.py` | Command-line benchmarks (no window). |
 
-## Simulation model
+## V3: Simulation model
 
 ### Agent lifecycle
 
@@ -193,12 +565,14 @@ pip install -r requirements.txt     # pygame-ce (still `import pygame`)
 ```bash
 python main.py                         # single-agent mode (V2); press M for multi-agent
 python main.py --multi                 # start in multi-agent mode (V3)
+python main.py --networked             # agents as separate processes over TCP (V4)
 python main.py --rows 40 --cols 60     # 2..100 each
 
-python -m unittest discover -s tests -v     # all tests (~2 s)
+python -m unittest discover -s tests -v     # all tests (~15 s; V4 tests start real processes)
 python benchmark.py                         # V2: BFS vs Dijkstra vs A*
 python benchmark_multi_agent.py             # V3: scenarios A-F (~15 s)
 python benchmark_concurrency.py             # V3: threads vs processes (~2 min)
+python benchmark_communication.py           # V4: in-process vs networked, faults, scaling (~25 s)
 ```
 
 ### Multi-agent controls (`--multi` or `M`)
@@ -212,7 +586,7 @@ python benchmark_concurrency.py             # V3: threads vs processes (~2 min)
 | `Delete` | remove selected agent | `A` | cycle algorithm (selected agent and new agents) |
 | `G` / `C` / `R` | random obstacles / clear / remove everything | `S` | scheduling policy |
 | `[` `]` / arrows | density / grid size | `-` / `=` | tick rate (1–60 ticks/s) |
-| `M` / `Esc` | single-agent mode / quit | `V` | all paths / selected path only |
+| `M` / `Esc` | networked mode / quit | `V` | all paths / selected path only |
 
 Scenarios: `4` independent, `5` intersection, `6` head-on corridor, `7`
 one-way bottleneck, `8` wall appears at tick 4, `9` random 20 agents on 40×40
@@ -580,7 +954,7 @@ What the numbers show:
 ## Testing
 
 ```bash
-python -m unittest discover -s tests -v      # 150 tests, ~2 s
+python -m unittest discover -s tests -v      # 190 tests, ~15 s
 ```
 
 | Suite | Tests | Covers |
@@ -593,15 +967,42 @@ python -m unittest discover -s tests -v      # 150 tests, ~2 s
 | `test_simulation.py` | 33 | agent management, hand-computed conflict scenarios (2/3/4-way vertex, swaps, following, stationary and arrived blockers, 4-agent rotation cycle), policies, determinism, environment edits, **120 randomized simulations with invariants checked after every tick** |
 | `test_multi_agent_evaluation.py` | 16 | scenario determinism and validity, expected outcome per scenario, metric identities, tick limit |
 | `test_concurrency.py` | 12 | thread/process results equal sequential, snapshot isolation, id association, error propagation, clean shutdown, stale-result rejection |
+| `test_protocol.py` (V4) | 13 | round trip, byte-by-byte and split-at-every-position framing, many frames per read, oversized headers, invalid JSON/UTF-8, versions, unknown types, envelope and payload validation, a valid example of every message type |
+| `test_transport.py` (V4) | 9 | real localhost sockets: ephemeral port, request/response, 5 simultaneous clients, invalid vs oversized frames, graceful and abortive disconnects, bounded receive, clean shutdown with every thread joined |
+| `test_communication.py` (V4) | 18 | worker logic without sockets; real processes: distinct PIDs, PID association, clean exits; **networked traces identical to V3** for 7 scenario/policy cases; invariants after every networked tick; crash keeps its cell; late replies never applied later; duplicates move once; hostile-client probe; reconnection resyncs from authoritative state; end-to-end correlation ids; heartbeat health states; routed agent messages and duplicate filtering; escalating process shutdown |
 
 **Mutation testing** (each safety check disabled on a scratch copy; the suite
 must fail). All 9 V3 mutants were caught: vertex resolution off; occupancy
 checks off; following allowed; vertex resolution *and* both built-in
 invariant checks off; tick-level invalidation removed; stale plans made
 executable; obstacles allowed on reserved cells; round-robin rotation removed;
-prolonged-blocking miscounted.
+prolonged-blocking miscounted. All 12 V4 mutants were caught: impersonation
+check, server-only types, message-id dedupe, per-tick duplicate check, tick-id
+check, version check, plan-mismatch check, path validation, duplicate
+registration, disconnected agents keeping plans, timed-out agents treated as
+participants, and the frame size limit.
 
 ## Known limitations
+
+**V4 (communication)**
+- **One OS process per agent:** about 25 MB each and about 12 ms of start-up
+  per agent; tested up to 50. It will not scale to thousands.
+- **The central server is a single point of failure.** No persistence, no
+  failover.
+- **No authentication or encryption.** Localhost only; any local process can
+  claim a free agent id.
+- **Full snapshots on every edit,** sent to every agent. No deltas.
+- **Disconnected agents keep their cell indefinitely,** which can block others.
+  There is no timeout-based removal and no takeover.
+- **Reconnection is minimal:** the reconnecting process must use the same
+  agent id, and it must replan.
+- **Agent messages are informational only.** They don't change navigation,
+  so deadlocks are unchanged.
+- **The tick deadline is fixed** (2 s in benchmarks, 0.5 s in the UI). There's
+  no adaptive timeout and no retry.
+- **Shutdown takes about 0.2 s** because of the reader threads' poll interval.
+
+**V3 and earlier**
 
 - **Independent planning:** agents ignore each other when planning, so
   head-on corridors, crowded intersections and dense maps often end STUCK
@@ -612,7 +1013,7 @@ prolonged-blocking miscounted.
 - **Coarse invalidation:** any edit invalidates every plan.
 - **Distinct goals required:** goals must be unique (positions must too).
 - **No auto-replanning in the UI:** after an edit the run pauses; press `P`.
-- **Switching modes** (`M`) keeps the environment but not the multi-agent
+- **Switching modes** (`M` cycles single → multi → networked) keeps the environment but not the multi-agent
   agents, and loading a scenario clears the single-agent start/goal.
 - **Concurrency:** results are from one machine and one GIL build; CPU and
   memory for warm process pools could not be attributed (children are still
@@ -627,11 +1028,11 @@ prolonged-blocking miscounted.
 
 Planned only. **None of this is implemented.**
 
-- **V4 — Agent communication:** agents exchange messages (intentions,
-  positions), still within one process.
-- **V5 — Distributed agent infrastructure:** agents as separate processes or
-  services communicating over a network; partial failure, latency.
+- **V5 — Distributed agent infrastructure:** agents on separate physical
+  machines (e.g. an M4 Pro and an M5 Max) communicating over a real network;
+  discovery, authentication/authorization, partial failure, clock skew,
+  latency budgets.
 - **V6 — Cooperative decision-making:** reservation-based or conflict-based
-  multi-agent planning to resolve the deadlocks V3 reports.
+  multi-agent planning to resolve the deadlocks V3/V4 report.
 - **V7 — Learning agents:** reinforcement learning, learned world models;
   later edge inference and physical deployment.
